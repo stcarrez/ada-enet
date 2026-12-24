@@ -18,7 +18,7 @@
 with Ada.Unchecked_Conversion;
 package body Net.Buffers is
 
-   ETHER_POS  : constant Uint16 := 0;
+   ETHER_POS  : constant Uint16 := HEADROOM;
    IP_POS     : constant Uint16 := ETHER_POS + 14;
    UDP_POS    : constant Uint16 := IP_POS + 20;  --  Note: this is wrong due to IP options.
    --  TCP_POS    : constant Uint16 := IP_POS + 24;  --  Note: this is wrong due to IP options.
@@ -148,14 +148,21 @@ package body Net.Buffers is
 
    function Get_Data_Address (Buf : in Buffer_Type) return System.Address is
    begin
-      return Buf.Packet.Data (Buf.Packet.Data'First)'Address;
+      return Buf.Packet.Data (ETHER_POS)'Address;
    end Get_Data_Address;
+
+   function Get_Buffer_Address
+     (Buf    : in Buffer_Type;
+      Offset : in Uint16) return System.Address is
+   begin
+      return Buf.Packet.Data (ETHER_POS - Offset)'Address;
+   end Get_Buffer_Address;
 
    function Get_Data_Size (Buf  : in Buffer_Type;
                            Kind : in Packet_Type) return Uint16 is
    begin
       if Buf.Size = 0 then
-         return Buf.Pos - Offsets (Kind);
+         return Buf.Pos - ETHER_POS - Offsets (Kind);
       else
          return Buf.Size - Offsets (Kind);
       end if;
@@ -163,7 +170,7 @@ package body Net.Buffers is
 
    procedure Set_Data_Size (Buf : in out Buffer_Type; Size : in Uint16) is
    begin
-      Buf.Pos  := Size + Offsets (Buf.Kind);
+      Buf.Pos  := ETHER_POS + Size + Offsets (Buf.Kind);
       Buf.Size := 0;
    end Set_Data_Size;
 
@@ -185,7 +192,7 @@ package body Net.Buffers is
                        Kind : in Packet_Type) is
    begin
       Buf.Kind := Kind;
-      Buf.Pos  := Offsets (Kind);
+      Buf.Pos  := ETHER_POS + Offsets (Kind);
    end Set_Type;
 
    --  ------------------------------
@@ -335,7 +342,7 @@ package body Net.Buffers is
    --  ------------------------------
    function Available (Buf : in Buffer_Type) return Net.Uint16 is
    begin
-      return Buf.Size - Buf.Pos;
+      return ETHER_POS + Buf.Size - Buf.Pos;
    end Available;
 
    --  ------------------------------
@@ -343,7 +350,7 @@ package body Net.Buffers is
    --  ------------------------------
    function Ethernet (Buf : in Buffer_Type) return Net.Headers.Ether_Header_Access is
    begin
-      return As_Ethernet (Buf.Packet.Data (Buf.Packet.Data'First)'Address);
+      return As_Ethernet (Buf.Packet.Data (ETHER_POS)'Address);
    end Ethernet;
 
    --  ------------------------------
@@ -351,7 +358,7 @@ package body Net.Buffers is
    --  ------------------------------
    function Arp (Buf : in Buffer_Type) return Net.Headers.Arp_Packet_Access is
    begin
-      return As_Arp (Buf.Packet.Data (Buf.Packet.Data'First)'Address);
+      return As_Arp (Buf.Packet.Data (ETHER_POS)'Address);
    end Arp;
 
    --  ------------------------------
@@ -407,24 +414,44 @@ package body Net.Buffers is
    --  ------------------------------
    function Is_Empty (List : in Buffer_List) return Boolean is
    begin
-      return List.Head = null;
+      return List.Tail = null;
    end Is_Empty;
 
    --  ------------------------------
-   --  Insert the buffer to the list.
+   --  Link the packet at the head of the ring list.
+   --  ------------------------------
+   procedure Link_Head (List   : in out Buffer_List;
+                        Packet : in Packet_Buffer_Access) is
+   begin
+      if List.Tail = null then
+         Packet.Next := Packet;
+         List.Tail := Packet;
+      else
+         Packet.Next := List.Tail.Next;
+         List.Tail.Next := Packet;
+      end if;
+   end Link_Head;
+
+   --  ------------------------------
+   --  Insert the buffer at the head of the list.
    --  ------------------------------
    procedure Insert (Into : in out Buffer_List;
                      Buf  : in out Buffer_Type) is
    begin
-      if Into.Tail = null then
-         Into.Tail := Buf.Packet;
-         Buf.Packet.Next := null;
-      else
-         Buf.Packet.Next := Into.Head;
-      end if;
-      Into.Head       := Buf.Packet;
-      Buf.Packet      := null;
+      Link_Head (Into, Buf.Packet);
+      Buf.Packet := null;
    end Insert;
+
+   --  ------------------------------
+   --  Append the buffer at the tail of the list.
+   --  ------------------------------
+   procedure Append (Into : in out Buffer_List;
+                     Buf  : in out Buffer_Type) is
+   begin
+      Link_Head (Into, Buf.Packet);
+      Into.Tail  := Buf.Packet;  --  The new head becomes the tail
+      Buf.Packet := null;
+   end Append;
 
    --  ------------------------------
    --  Release all the buffers held by the list.
@@ -449,13 +476,17 @@ package body Net.Buffers is
    --  ------------------------------
    procedure Peek (From : in out Buffer_List;
                    Buf  : in out Buffer_Type) is
+      Head : constant Packet_Buffer_Access := From.Tail.Next;
    begin
-      Buf.Packet := From.Head;
-      Buf.Size   := Buf.Packet.Size;
-      From.Head  := From.Head.Next;
-      if From.Head = null then
+      if Head = From.Tail then
          From.Tail := null;
+      else
+         From.Tail.Next := Head.Next;
       end if;
+
+      Head.Next  := null;
+      Buf.Packet := Head;
+      Buf.Size   := Head.Size;
    end Peek;
 
    --  ------------------------------
@@ -465,15 +496,19 @@ package body Net.Buffers is
    --  ------------------------------
    procedure Transfer (To   : in out Buffer_List;
                        From : in out Buffer_List) is
+      To_Head : Packet_Buffer_Access;
    begin
-      if To.Tail /= null then
-         To.Tail.Next := From.Head;
-         From.Head := To.Head;
-      else
-         To.Tail := From.Tail;
-         To.Head := From.Head;
+      if From.Tail = null then
+         return;
+      elsif To.Tail /= null then
+         --  Join two rings: To's tail points to From's head, From's tail
+         --  points to To's head.
+         To_Head := To.Tail.Next;
+         To.Tail.Next := From.Tail.Next;
+         From.Tail.Next := To_Head;
       end if;
-      From.Head := null;
+
+      To.Tail := From.Tail;
       From.Tail := null;
    end Transfer;
 
@@ -506,12 +541,8 @@ package body Net.Buffers is
             exit when Free_List = null;
             Packet := Free_List;
             Free_List := Packet.Next;
-            if List.Tail = null then
-               List.Tail := Packet;
-            else
-               Packet.Next := List.Head;
-            end if;
-            List.Head := Packet;
+            Packet.Size := 0;
+            Link_Head (List, Packet);
          end loop;
       end Allocate;
 
@@ -523,11 +554,15 @@ package body Net.Buffers is
       end Release;
 
       procedure Release (List : in out Buffer_List) is
+         Head : Packet_Buffer_Access;
       begin
-         List.Tail.Next := Free_List;
-         Free_List   := List.Head;
-         List.Head   := null;
-         List.Tail   := null;
+         if List.Tail /= null then
+            --  Break the ring and put the list in front of the free list
+            Head := List.Tail.Next;
+            List.Tail.Next := Free_List;
+            Free_List := Head;
+            List.Tail := null;
+         end if;
       end Release;
 
       procedure Add_Region (Addr  : in System.Address;
